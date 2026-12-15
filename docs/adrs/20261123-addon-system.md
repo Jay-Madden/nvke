@@ -13,7 +13,7 @@ The primary purpose of this ADR is to define the enablement of that capability.
 
 A single capability can require coordinated configuration across multiple independently reconciled objects. We will express that coordination as transformations of the desired objects during cluster provisioning, using NVKECluster as shared context. These transformations form the core of an Accelerated Addon.
 
-[SysCMP](https://github.com/NVIDIA/cluster-api-addon-provider-syscmp) will deliver the cluster runtime configuration.
+Each AddonRelease can declare a `delivery.template` for the runtime delivery object, such as a SysCMP `SystemComponent`. The NVKECluster reconciler passes that object through the same CEL transformations, creates it in the cluster's namespace, and reads its declared health condition.
 
  ```mermaid
    %%{init: {"theme": "redux-dark-color", "look": "handDrawn"}}%%
@@ -121,7 +121,7 @@ spec:
     digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 ```
 
-An AddonRelease binds a SysCMP package to CEL transformations. Each transformation selects a resource Kind and optionally narrows matching objects with a `when` predicate.
+An AddonRelease pairs an optional `delivery` template and `healthCondition` with CEL transformations. Each transformation selects a Kind and can narrow matches with a `when` predicate.
 
 - `when` (optional): boolean CEL predicate. When omitted, the transformation applies to all objects of the selected Kind.
 - `spec`: the selected object's spec.
@@ -137,8 +137,20 @@ kind: AddonRelease
 metadata:
   name: nais-1.0.0
 spec:
-  systemPackageRef:
-    name: nais-1.0.0
+  delivery:
+    template:
+      apiVersion: addons.cluster.x-k8s.io/v1alpha1
+      kind: SystemComponent
+      spec:
+        clusterRef:
+          apiGroup: cluster.x-k8s.io
+          kind: Cluster
+          name: ""
+        systemPackageRef:
+          apiGroup: addons.cluster.x-k8s.io
+          kind: SystemPackage
+          name: nais-1.0.0
+    healthCondition: Available
   transformations:
     - kind: LaunchLayerCluster
       expression: |
@@ -205,6 +217,9 @@ spec:
         spec.systemPackageRef.name == "nais-1.0.0"
       expression: |
         spec.deepMerge({
+          "clusterRef": {
+            "name": cluster.metadata.name
+          },
           "values": {
             "podCIDRs": cluster.spec.clusterNetwork.pods.cidrBlocks,
             "serviceCIDRs": cluster.spec.clusterNetwork.services.cidrBlocks
@@ -483,9 +498,30 @@ kind: AddonRelease
 metadata:
   name: aicr-gb300-training-1.0.0
 spec:
-  systemPackageRef:
-    name: aicr-gb300-training-1.0.0
-  transformations: []
+  delivery:
+    template:
+      apiVersion: addons.cluster.x-k8s.io/v1alpha1
+      kind: SystemComponent
+      spec:
+        clusterRef:
+          apiGroup: cluster.x-k8s.io
+          kind: Cluster
+          name: ""
+        systemPackageRef:
+          apiGroup: addons.cluster.x-k8s.io
+          kind: SystemPackage
+          name: aicr-gb300-training-1.0.0
+    healthCondition: Available
+  transformations:
+    - kind: SystemComponent
+      when: |
+        spec.systemPackageRef.name == "aicr-gb300-training-1.0.0"
+      expression: |
+        spec.deepMerge({
+          "clusterRef": {
+            "name": cluster.metadata.name
+          }
+        })
 ---
 apiVersion: service.nvke.nvidia.com/v1
 kind: AddonReleaseChannel
@@ -525,12 +561,12 @@ The NVKECluster reconciler will:
 4. Treat transformations with no matching objects, or where `when` evaluates to `false`, as no-ops.
     * A release can support multiple provider Kinds and node-pool roles without requiring all of them to be present.
 
-Each reconciliation constructs the base desired configuration, including SystemComponents, applies the transformations, and then materializes and applies the resulting objects. Transformations do not operate on previously transformed live objects.
+Each reconciliation constructs the base desired configuration, including each add-on's `delivery.template` object in the cluster's namespace, applies the transformations, and then materializes and applies the resulting objects. Transformations do not operate on previously transformed live objects.
 
 If an add-on's CEL evaluation fails, the reconciler will:
 
 1. Discard that add-on's partial transformations.
-2. Not create its SystemComponent.
+2. Not create its delivery object.
 3. Update the NVKECluster conditions using the management engine's existing pattern.
 4. Continue with the remaining add-ons.
 
@@ -558,11 +594,11 @@ The initial helper set covers common targeting and spec-mutation patterns:
 Add-on health requires both:
 
 1. The corresponding CAPI Machines have converged to the final composed template configuration.
-2. The associated SystemComponent reports healthy through SysCMP.
+2. The add-on's delivery object reports its declared `healthCondition` as `True`, such as `Available` on a SysCMP `SystemComponent`.
 
 Unhealthy add-ons do not block cluster provisioning.
 
-CAPI and the providers remain responsible for machine rollout. SysCMP remains responsible for OCI bundle delivery.
+CAPI and the providers remain responsible for machine rollout. The configured delivery controller, SysCMP by default, remains responsible for OCI bundle delivery.
 
 ### Features considered but postponed
 
