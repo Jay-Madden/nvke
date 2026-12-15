@@ -84,8 +84,8 @@ Within each add-on stage:
 
 ```text
 For each desired object:
-    matching Kind -> CEL(current spec, cluster) -> replacement spec
-    unmatched Kind -> unchanged object
+    matching Kind and when(spec, cluster, target) -> CEL(current spec, cluster, target) -> replacement spec
+    unmatched Kind or when == false -> unchanged object
 ```
 
 The analogy has two limits:
@@ -121,10 +121,12 @@ spec:
     digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 ```
 
-An AddonRelease binds a SysCMP package to CEL transformations. Each transformation selects a resource Kind and applies to all matching objects in the cluster.
+An AddonRelease binds a SysCMP package to CEL transformations. Each transformation selects a resource Kind and optionally narrows matching objects with a `when` predicate.
 
+- `when` (optional): boolean CEL predicate. When omitted, the transformation applies to all objects of the selected Kind.
 - `spec`: the selected object's spec.
 - `cluster`: the full NVKECluster object, available as read-only context.
+- `target`: read-only context for the matched object, such as its role and owning node pool when applicable.
 - Return value: the complete transformed spec.
 
 Example based on [Node setup for ovn-kubernetes in DPU mode](https://docs.google.com/document/d/1JaknOCGzq3yoEUKO8SBLJL9ijryWApusJF_pmGcOIk4/edit?tab=t.0).
@@ -148,6 +150,8 @@ spec:
           }
         })
     - kind: LaunchLayerMachineTemplate
+      when: |
+        target.isWorker()
       expression: |
         spec.deepMerge({
           "template": {
@@ -160,26 +164,20 @@ spec:
           }
         })
     - kind: KubeadmConfigTemplate
+      when: |
+        target.isWorker()
       expression: |
         spec.deepMerge({
           "template": {
             "spec": {
-              "files":
-                spec.template.spec.?files.orValue([])
-                  .filter(f,
-                    f.path != "/etc/sysctl.d/90-nais-host-ports.conf")
-                + [{
-                    "path": "/etc/sysctl.d/90-nais-host-ports.conf",
-                    "owner": "root:root",
-                    "permissions": "0644",
-                    "content":
-                      "net.ipv4.ip_local_port_range = 32768 39999\n"
-                  }],
-              "preKubeadmCommands":
-                spec.template.spec.?preKubeadmCommands.orValue([])
-                + [
-                    "sysctl -p /etc/sysctl.d/90-nais-host-ports.conf"
-                  ]
+              "files": spec.template.spec.?files.orValue([]).upsertBy("path", {
+                "path": "/etc/sysctl.d/90-nais-host-ports.conf",
+                "owner": "root:root",
+                "permissions": "0644",
+                "content": "net.ipv4.ip_local_port_range = 32768 39999\n"
+              }),
+              "preKubeadmCommands": spec.template.spec.?preKubeadmCommands.orValue([])
+                .appendUnique(["sysctl -p /etc/sysctl.d/90-nais-host-ports.conf"])
             }
           }
         })
@@ -189,37 +187,29 @@ spec:
           "template": {
             "spec": {
               "kubeadmConfigSpec": {
-                "files":
-                  spec.template.spec.kubeadmConfigSpec.?files.orValue([])
-                    .filter(f,
-                      f.path != "/etc/sysctl.d/90-nais-host-ports.conf")
-                  + [{
-                      "path": "/etc/sysctl.d/90-nais-host-ports.conf",
-                      "owner": "root:root",
-                      "permissions": "0644",
-                      "content":
-                        "net.ipv4.ip_local_port_range = 32768 39999\n"
-                    }],
-                "preKubeadmCommands":
-                  spec.template.spec.kubeadmConfigSpec.?preKubeadmCommands.orValue([])
-                  + [
-                      "sysctl -p /etc/sysctl.d/90-nais-host-ports.conf"
-                    ]
+                "files": spec.template.spec.kubeadmConfigSpec.?files.orValue([]).upsertBy("path", {
+                  "path": "/etc/sysctl.d/90-nais-host-ports.conf",
+                  "owner": "root:root",
+                  "permissions": "0644",
+                  "content": "net.ipv4.ip_local_port_range = 32768 39999\n"
+                }),
+                "preKubeadmCommands": spec.template.spec.kubeadmConfigSpec.?preKubeadmCommands.orValue([])
+                  .appendUnique(["sysctl -p /etc/sysctl.d/90-nais-host-ports.conf"])
               }
             }
           }
         })
     # Just illustrates how one would set runtime config
     - kind: SystemComponent
-      expression: |
+      when: |
         spec.systemPackageRef.name == "nais-1.0.0"
-          ? spec.deepMerge({
-              "values": {
-                "podCIDRs": cluster.spec.clusterNetwork.pods.cidrBlocks,
-                "serviceCIDRs": cluster.spec.clusterNetwork.services.cidrBlocks
-              }
-            })
-          : spec
+      expression: |
+        spec.deepMerge({
+          "values": {
+            "podCIDRs": cluster.spec.clusterNetwork.pods.cidrBlocks,
+            "serviceCIDRs": cluster.spec.clusterNetwork.services.cidrBlocks
+          }
+        })
   lifecycle:
     deprecated: false
     hidden: false
@@ -335,9 +325,6 @@ spec:
       securityGroups:
         primaryNetworkInterface:
           - example-control-plane-sg-id
-      dpuOffload: true
-      nodeLabels:
-        k8s.ovn.org/dpu-host: ""
 ---
 apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
 kind: LaunchLayerMachineTemplate
@@ -533,10 +520,10 @@ spec:
 The NVKECluster reconciler will:
 
 1. Apply add-on transformations in the order declared on the cluster.
-2. Pass each matching object's spec to the transformation and replace it with the returned spec.
+2. Evaluate `when` (if set) and optionally pass each matching object's spec to `expression`, replacing it with the returned spec.
 3. Allow later transformations to override earlier values.
-4. Treat transformations with no matching objects as no-ops.
-    * A release can support multiple provider Kinds without requiring all of them to be present.
+4. Treat transformations with no matching objects, or where `when` evaluates to `false`, as no-ops.
+    * A release can support multiple provider Kinds and node-pool roles without requiring all of them to be present.
 
 Each reconciliation constructs the base desired configuration, including SystemComponents, applies the transformations, and then materializes and applies the resulting objects. Transformations do not operate on previously transformed live objects.
 
@@ -546,6 +533,25 @@ If an add-on's CEL evaluation fails, the reconciler will:
 2. Not create its SystemComponent.
 3. Update the NVKECluster conditions using the management engine's existing pattern.
 4. Continue with the remaining add-ons.
+
+### CEL environment and built-in helpers
+
+Both `when` and `expression` evaluate in a single, bounded CEL environment with three read-only inputs:
+
+- `spec`: the matched object's current spec.
+- `cluster`: the full `NVKECluster` object.
+- `target`: metadata about the matched object (`role`, `labels`, and `nodePool` when the object belongs to a worker pool).
+
+The initial helper set covers common targeting and spec-mutation patterns:
+
+| Helper | Category | Behavior |
+| --- | --- | --- |
+| `target.isWorker()` / `target.isControlPlane()` | Targeting | Reports whether the matched object belongs to a worker pool or the control plane. |
+| `target.hasLabel(key)` / `target.hasLabel(key, value)` | Targeting | Checks whether the matched object or its node pool carries a label (and optional value). |
+| `semverCompare(constraint, version)` | Targeting | Evaluates a semantic-version constraint against a version string such as the cluster's Kubernetes version. |
+| `map.deepMerge(patch)` | Mutation | Returns a copy with nested maps merged recursively and lists or scalars replaced. |
+| `list.upsertBy(key, item)` | Mutation | Replaces the existing element whose `key` field matches `item[key]`, or appends `item` if absent (for entries such as bootstrap `files` by `path` or `kubeletExtraArgs` by `name`). |
+| `list.appendUnique(items)` | Mutation | Appends elements from `items` that are not already present in the list (for idempotent command lists). |
 
 ### Health
 
@@ -563,8 +569,6 @@ CAPI and the providers remain responsible for machine rollout. SysCMP remains re
 - **Dependencies and grouping**
   - Keep add-ons independent.
   - Avoid dependency graphs and profile composition.
-- **Node-pool and resource selectors**
-  - Kind-based, cluster-wide application covers the initial scope.
 - **Custom health checks**
   - Start with SysCMP health.
   - Require machine/template convergence.
